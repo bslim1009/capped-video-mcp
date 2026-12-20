@@ -8,7 +8,7 @@ import contextlib
 import json
 import logging
 from collections.abc import AsyncIterator
-from typing import Any
+from typing import Annotated, Any
 
 import anyio
 from mcp.server.mcpserver import Context, MCPServer
@@ -138,12 +138,26 @@ def create_server(app: App) -> MCPServer:
             raise tool_error(e) from e
 
     @mcp.tool(annotations=ToolAnnotations(read_only_hint=True, open_world_hint=False))
-    async def get_video_status(job_id: str, wait_seconds: int = 30) -> dict[str, Any]:
-        """Check a job's status. Not billed.
+    async def get_video_status(
+        job_id: Annotated[str, Field(description="The job_id returned by generate_video (or found with list_jobs).")],
+        wait_seconds: Annotated[int, Field(description=(
+            "How long to block waiting for the job to finish, in seconds (0 to 60, default 30). "
+            "0 returns the current status right away."))] = 30,
+    ) -> dict[str, Any]:
+        """Check a job's status, waiting for it to finish. Not billed.
 
-        Waits up to wait_seconds (max 60) for the job to finish.
-        If status is queued/running/canceling/downloading, call this tool again.
-        When it is succeeded, file holds the path of the saved video.
+        Blocks for up to wait_seconds and returns as soon as the job reaches a final state. Every response has
+        status and a message saying what to do next; error explains a failure.
+        Still in progress (reserved, queued, running, canceling, downloading): call this tool again.
+        Final states:
+        - succeeded: file holds the path of the saved video. Check it with preview_video.
+        - lost: generated but the download failed; recover it with download_video (only while the provider keeps
+          the result, about an hour on Replicate).
+        - failed: the provider failed or the job timed out. It may still be billed; a new generate_video is allowed.
+        - create_failed: the provider rejected the request before creating it. Not billed; fix the request and retry.
+        - unknown: the request may have been created and billed. Do not resend it; check the provider dashboard.
+        - canceled: stopped with cancel_video.
+        Use cancel_video to stop a job and list_jobs to find a job_id.
         """
         try:
             return await app.status(job_id, wait_seconds)
@@ -152,10 +166,25 @@ def create_server(app: App) -> MCPServer:
 
     @mcp.tool(annotations=ToolAnnotations(read_only_hint=False, destructive_hint=False,
                                           idempotent_hint=True, open_world_hint=False))
-    async def download_video(job_id: str, wait_seconds: int = 30) -> dict[str, Any]:
-        """Retry the download of a job whose video could not be downloaded (lost), or return the saved file path. Not billed.
+    async def download_video(
+        job_id: Annotated[str, Field(description="The job_id returned by generate_video (or found with list_jobs).")],
+        wait_seconds: Annotated[int, Field(description=(
+            "How long to block waiting for the download to finish, in seconds (0 to 60, default 30). "
+            "0 returns the current status right away."))] = 30,
+    ) -> dict[str, Any]:
+        """Recover a finished video that the server could not save, or get the saved file path. Not billed.
 
-        The server downloads results automatically, so this is rarely needed. It takes no URL or path.
+        Use it when get_video_status reports status lost (the provider finished but the download failed or ran out
+        of retries). It puts the job back into the download queue and then waits like get_video_status: it blocks
+        for up to wait_seconds and returns as soon as the job reaches a final state; if the download is still running
+        it returns status downloading or running, so call it (or get_video_status) again. On success, file holds the
+        path of the saved video.
+        For a succeeded job it returns the saved file path immediately (an error if the file was deleted). For a job
+        still in progress it simply waits, like get_video_status; use get_video_status for normal polling. Jobs that
+        failed, were canceled, were rejected or have an unknown outcome cannot be downloaded.
+        Recovery only works while the provider still keeps the result (Replicate deletes it about an hour after
+        completion). The server downloads finished videos automatically, so this is rarely needed. It takes no URL
+        or path, and refuses to retry when the limit of jobs in progress is reached.
         """
         try:
             return await app.download(job_id, wait_seconds)

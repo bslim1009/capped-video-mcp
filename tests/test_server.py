@@ -24,6 +24,16 @@ async def test_tools_listed(make_app):
     props = tools["generate_video"].input_schema["properties"]
     assert {"request_id", "force"} <= set(props)
     assert "duplicate" in tools["generate_video"].description
+    # download_video: 매개변수 설명이 스키마에 있고, 대신 쓸 도구(get_video_status)를 안내한다
+    dl = tools["download_video"]
+    assert all(p.get("description") for p in dl.input_schema["properties"].values())
+    assert "get_video_status" in dl.description and "lost" in dl.description
+    st = tools["get_video_status"]
+    assert all(p.get("description") for p in st.input_schema["properties"].values())
+    # 최종 상태마다 다음 행동을 안내한다 (상태 목록이 바뀌면 설명도 고쳐야 한다)
+    from capped_video_mcp import ledger as L
+    assert all(status in st.description for status in L.PENDING | L.TERMINAL)
+    assert "download_video" in st.description and "preview_video" in st.description
 
 
 async def test_generate_and_status_via_protocol(make_app):
