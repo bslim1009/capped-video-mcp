@@ -146,8 +146,7 @@ def create_server(app: App) -> MCPServer:
     ) -> dict[str, Any]:
         """Check a job's status, waiting for it to finish. Not billed.
 
-        Blocks for up to wait_seconds and returns as soon as the job reaches a final state. Every response has
-        status and a message saying what to do next; error explains a failure.
+        Blocks for up to wait_seconds and returns as soon as the job reaches a final state.
         Still in progress (reserved, queued, running, canceling, downloading): call this tool again.
         Final states:
         - succeeded: file holds the path of the saved video. Check it with preview_video.
@@ -174,17 +173,15 @@ def create_server(app: App) -> MCPServer:
     ) -> dict[str, Any]:
         """Recover a finished video that the server could not save, or get the saved file path. Not billed.
 
-        Use it when get_video_status reports status lost (the provider finished but the download failed or ran out
-        of retries). It puts the job back into the download queue and then waits like get_video_status: it blocks
-        for up to wait_seconds and returns as soon as the job reaches a final state; if the download is still running
-        it returns status downloading or running, so call it (or get_video_status) again. On success, file holds the
-        path of the saved video.
-        For a succeeded job it returns the saved file path immediately (an error if the file was deleted). For a job
-        still in progress it simply waits, like get_video_status; use get_video_status for normal polling. Jobs that
-        failed, were canceled, were rejected or have an unknown outcome cannot be downloaded.
-        Recovery only works while the provider still keeps the result (Replicate deletes it about an hour after
-        completion). The server downloads finished videos automatically, so this is rarely needed. It takes no URL
-        or path, and refuses to retry when the limit of jobs in progress is reached.
+        Use it when get_video_status reports status lost (generated, but the download failed). It requeues the
+        download: the job becomes running again and takes one in-progress slot; it never starts a new generation.
+        It then blocks for up to wait_seconds, returning early on a final state; if the download is still running,
+        poll with get_video_status. On success, file holds the saved video path.
+        A succeeded job returns its file path at once (an error if the file was deleted). Failed, canceled, rejected
+        and unknown-outcome jobs cannot be downloaded.
+        Recovery works only while the provider keeps the result (about an hour on Replicate). Videos download
+        automatically, so this is rarely needed. Takes no URL or path; refused when the in-progress job limit is
+        reached.
         """
         try:
             return await app.download(job_id, wait_seconds)
