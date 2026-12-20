@@ -49,6 +49,8 @@ class MockProvider:
 
     async def get_task(self, job: dict[str, Any]) -> TaskState:
         rid = job["remote_id"]
+        if rid in self.cancelled:
+            return TaskState("failed", error="mock: 취소됨")
         prompt = self._prompts.get(rid, "")
         n = self._calls.get(rid, self._steps)
         self._calls[rid] = n + 1

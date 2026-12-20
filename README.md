@@ -76,10 +76,12 @@ Pass `CAPPED_VIDEO_PROVIDER=mock` and the server never calls a real API; it prod
 | `generate_video` | **yes** | Creates a generation job and returns a `job_id`. `model`, `resolution`, `duration_sec` and `aspect_ratio` can be chosen per request. Pass `image_path` (absolute path to a local image) for image-to-video, or `reference_image_paths` / `reference_audio_paths` / `reference_dir` for reference-to-video. **An identical request within the last 10 minutes does not create a new job; it returns the existing `job_id` with `duplicate: true`** (no charge). `request_id` also deduplicates; use `force: true` only when you really want a second copy |
 | `get_video_status` | no | Job status. Waits up to 60 s. Returns the file path when finished |
 | `download_video` | no | Retry the download if the automatic one failed |
-| `get_usage` | no | Today's and this month's usage against the caps |
+| `cancel_video` | no | Cancels a job that is still queued or running at the provider. The job becomes `canceling`, then `canceled` once the provider stops it; if the generation finishes first, the video is saved as usual. A job whose generation already finished is not canceled. Billing may already have started, so the estimated cost stays in the usage ledger |
+| `list_jobs` | no | Recent jobs, newest first, with status, model, estimated cost, prompt and saved file. Filter with `status`, cap with `limit` (default 20, max 100). Handy for finding a `job_id` from an earlier session |
+| `get_usage` | no | Spend so far: today's and this month's usage against the caps |
 | `estimate_video` | no | Estimated cost per model for the given constraints (duration, resolution, aspect ratio), cheapest first, with remaining budget. Includes the cheapest model that fits the budget (`cheapest`), models that can't satisfy the constraints and why (`unavailable`), and a recent identical request if any (`duplicate_of`). With `image_path` it compares image-to-video models only; with reference files it compares reference-to-video models and returns which file is `[Image1]`, `[Audio1]`, … (`references`) |
 | `preview_video` | no | Returns 6 frames of a finished video tiled into one **image**, so the agent can look at the result and decide whether to regenerate. Needs ffmpeg (returns the reason if missing) |
-| `list_models` | no | Allowed models, prices, duration ranges and current defaults |
+| `list_models` | no | Model catalog: what each model accepts, unit prices, duration ranges and current defaults (for the cost of a specific request, use `estimate_video`) |
 
 Results are collected only while the server (your client session) is running. Don't close the session while a generation is in progress.
 
@@ -120,7 +122,7 @@ generate_video(
 
 ### Duplicate request detection
 
-Agents tend to resend a request when a response is slow or ambiguous. If a request with the same prompt (whitespace-normalized), model, resolution, duration, aspect ratio and input image content arrives within `duplicate_window_minutes` (default 10), the server returns the existing job's status instead of calling the provider. Rejected (`create_failed`, not billed) and failed (`failed`) jobs are not treated as duplicates, so they can be retried. The check and the reservation happen under the same file lock, so two clients sending the same request at once still create only one job. Disable with `CAPPED_VIDEO_DUPLICATE_WINDOW_MINUTES=0`.
+Agents tend to resend a request when a response is slow or ambiguous. If a request with the same prompt (whitespace-normalized), model, resolution, duration, aspect ratio and input image content arrives within `duplicate_window_minutes` (default 10), the server returns the existing job's status instead of calling the provider. Rejected (`create_failed`, not billed), failed (`failed`) and canceled (`canceling`, `canceled`) jobs are not treated as duplicates, so they can be retried. The check and the reservation happen under the same file lock, so two clients sending the same request at once still create only one job. Disable with `CAPPED_VIDEO_DUPLICATE_WINDOW_MINUTES=0`.
 
 ### Cost confirmation before generating (optional)
 
@@ -185,7 +187,7 @@ Empty values are treated as unset (a value in `.env` is used instead). Invalid v
 | Installed with `uvx`/`pip` | `~/.capped-video-mcp` (Windows: `C:\Users\<name>\.capped-video-mcp`) |
 | Run from this repository after `uv sync` | repository root |
 
-Contents: `config.toml` and `.env` (optional, created by you), `output/` (videos), `data/usage.json` (usage ledger), `logs/`.
+Contents: `config.toml` and `.env` (optional, created by you), `output/` (videos), `data/usage.json` (usage ledger and job list, including prompts), `logs/`.
 
 Example data-directory `config.toml`. Tables (`[limits]`, …) are merged key by key; lists (`[[models]]`, `allowed_hosts`) are replaced as a whole.
 

@@ -10,7 +10,9 @@ async def test_tools_listed(make_app):
     async with Client(server) as c:
         tools = {t.name: t for t in (await c.list_tools()).tools}
     assert set(tools) == {"generate_video", "get_video_status", "download_video", "get_usage", "list_models",
-                          "estimate_video", "preview_video"}
+                          "estimate_video", "preview_video", "cancel_video", "list_jobs"}
+    assert tools["list_jobs"].annotations.read_only_hint is True
+    assert tools["cancel_video"].annotations.destructive_hint is True
     assert tools["preview_video"].annotations.read_only_hint is True
     assert "ctx" not in tools["generate_video"].input_schema["properties"]
     assert tools["estimate_video"].annotations.read_only_hint is True

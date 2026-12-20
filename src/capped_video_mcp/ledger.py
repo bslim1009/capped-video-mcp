@@ -37,10 +37,12 @@ FAILED = "failed"              # 원격 생성 실패 또는 타임아웃 (과�
 CREATE_FAILED = "create_failed"  # 원격 작업 생성 자체가 확정 거부됨 (과금 없음 → 합계 제외)
 UNKNOWN = "unknown"            # 생성 요청이 나갔는지/만들어졌는지 모름 (비용 포함)
 LOST = "lost"                  # 원격에서 끝났지만 내려받지 못함 (download_video 로 재시도 가능)
+CANCELING = "canceling"        # 취소 요청을 보냄. 원격이 멈췄는지는 수거기가 확인한다 (그사이 끝나면 정상 수거)
+CANCELED = "canceled"          # 원격이 취소로 멈춤 (취소 전에 과금이 시작됐을 수 있어 비용 포함)
 
-PENDING = frozenset({RESERVED, QUEUED, RUNNING, DOWNLOADING})
-COLLECTABLE = frozenset({QUEUED, RUNNING})
-TERMINAL = frozenset({SUCCEEDED, FAILED, CREATE_FAILED, UNKNOWN, LOST})
+PENDING = frozenset({RESERVED, QUEUED, RUNNING, CANCELING, DOWNLOADING})
+COLLECTABLE = frozenset({QUEUED, RUNNING, CANCELING})
+TERMINAL = frozenset({SUCCEEDED, FAILED, CREATE_FAILED, UNKNOWN, LOST, CANCELED})
 NOT_CHARGED = frozenset({CREATE_FAILED})
 
 STALE_DOWNLOAD = timedelta(minutes=10)   # 이보다 오래 heartbeat 가 없으면 다운로드한 프로세스가 죽은 것으로 본다
@@ -61,8 +63,9 @@ class DuplicateRequest(Exception):
         self.matched_by = matched_by  # "request_id" 또는 "fingerprint"
 
 
-# 중복으로 보지 않는 상태: 과금되지 않았거나(create_failed) 확정 실패(failed)라서 다시 시도해도 되는 작업.
-RETRYABLE = frozenset({CREATE_FAILED, FAILED})
+# 중복으로 보지 않는 상태: 과금되지 않았거나(create_failed) 확정 실패(failed)거나 사용자가 취소한(canceling·canceled)
+# 작업이라 다시 시도해도 되는 작업.
+RETRYABLE = frozenset({CREATE_FAILED, FAILED, CANCELING, CANCELED})
 
 
 def _now() -> datetime:
@@ -204,6 +207,7 @@ class Ledger:
                 "provider": req.model.provider,
                 "model": req.model.alias,
                 "model_ref": req.model.model_ref,
+                "prompt": req.prompt,       # list_jobs 에서 어떤 작업인지 알아보게 한다 (감사 로그에도 남는다)
                 "resolution": req.resolution,
                 "duration_sec": req.duration_sec,
                 "aspect_ratio": req.aspect_ratio,
@@ -306,6 +310,22 @@ class Ledger:
             if job is None or job["status"] not in expected:
                 return None
             job.update(fields)
+            job["updated_at"] = self.now().isoformat()
+            self._write(data)
+            return dict(job)
+
+    def mark_canceling(self, job_id: str) -> dict[str, Any] | None:
+        """원격 완료를 아직 보지 못한 queued/running 작업만 canceling 으로 바꾼다. 아니면 None.
+
+        완료 여부(completed_at)를 잠금 안에서 다시 본다: 그사이 수거기가 완료를 기록했으면 (다운로드 재시도 대기로
+        running 에 돌아왔어도) 이미 과금된 결과이므로 취소로 표시하지 않는다.
+        """
+        with self._locked():
+            data = self._read()
+            job = data["jobs"].get(job_id)
+            if job is None or job["status"] not in (QUEUED, RUNNING) or job.get("completed_at"):
+                return None
+            job["status"] = CANCELING
             job["updated_at"] = self.now().isoformat()
             self._write(data)
             return dict(job)

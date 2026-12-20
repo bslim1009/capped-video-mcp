@@ -25,7 +25,7 @@ from .collector import Collector
 from .config import KIND_NAMES, Secrets, Settings, default_home, load_secrets, load_settings
 from .download import DownloadError, download_video
 from .ledger import Ledger
-from .log import Audit
+from .log import Audit, redact
 from .media import MediaFile, list_reference_dir, load_audio, load_image
 from .policy import (
     GenerationRequest,
@@ -64,7 +64,13 @@ STATUS_MESSAGES = {
     L.CREATE_FAILED: "생성 요청이 거부됐습니다. 과금되지 않습니다.",
     L.UNKNOWN: "생성 요청의 결과를 알 수 없습니다. 같은 요청을 다시 보내기 전에 제공처 대시보드를 확인하세요.",
     L.LOST: "생성은 끝났지만 내려받지 못했습니다. download_video 로 다시 시도할 수 있습니다.",
+    L.CANCELING: ("취소 요청을 보냈습니다. 제공처가 멈추면 canceled 가 됩니다. 그사이 생성이 끝났으면 (이미 과금) "
+                  "영상은 그대로 저장됩니다. get_video_status 로 확인하세요."),
+    L.CANCELED: "취소했습니다. 취소 전에 과금이 시작됐을 수 있어 예상 비용은 사용량에 그대로 남깁니다.",
 }
+LIST_JOBS_MAX = 100
+CANCEL_WAIT_SEC = 10   # cancel_video 가 수거기의 확인(canceled 확정)을 기다리는 최대 시간
+LIST_PROMPT_CHARS = 200
 
 
 class AppError(Exception):
@@ -509,9 +515,14 @@ class App:
             state = await provider.get_task(job)
         except ProviderError as e:
             log.warning("상태 조회 실패 %s: %s", job_id, e.message)
-            if age > timedelta(minutes=lim.job_timeout_minutes + lim.download_retry_minutes):
+            if st == L.CANCELING and not e.retryable and not job.get("completed_at"):
+                # 취소 뒤 원격이 작업을 지웠다 (예: 404). 더 조회해도 받을 결과가 없다.
+                if self.ledger.transition(job_id, {L.CANCELING}, status=L.CANCELED, error=None):
+                    self.audit.write("canceled", job_id=job_id, error=e.message)
+                return
+            if age >timedelta(minutes=lim.job_timeout_minutes + lim.download_retry_minutes):
                 # 원격 완료를 본 적이 있으면 '받지 못함(lost)', 아니면 '실패'. 회수 중인 다운로드도 정리한다.
-                final = L.LOST if job.get("completed_at") else L.FAILED
+                final = L.LOST if job.get("completed_at") else L.CANCELED if st == L.CANCELING else L.FAILED
                 if self.ledger.transition(job_id, L.COLLECTABLE | {L.DOWNLOADING}, status=final,
                                           error=f"상태 조회가 계속 실패해 중단했습니다: {e.message}"):
                     self.audit.write("gave_up", job_id=job_id, status=final, error=e.message)
@@ -527,14 +538,21 @@ class App:
                     await provider.cancel(job)
                 except ProviderError as e:
                     log.warning("취소 실패 %s: %s", job_id, e.message)
-                if self.ledger.transition(job_id, L.COLLECTABLE, status=L.FAILED, error="시간 초과로 취소했습니다."):
-                    self.audit.write("timeout", job_id=job_id)
+                final = L.CANCELED if st == L.CANCELING else L.FAILED
+                if self.ledger.transition(job_id, L.COLLECTABLE, status=final, error="시간 초과로 취소했습니다."):
+                    self.audit.write("timeout", job_id=job_id, status=final)
                 return
-            if st in L.COLLECTABLE and st != state.status:
+            # canceling 은 원격이 멈출 때까지 유지한다 (running 으로 되돌리지 않는다).
+            if st in (L.QUEUED, L.RUNNING) and st != state.status:
                 self.ledger.transition(job_id, {st}, status=state.status, error=None)
             return
 
         if state.status == "failed":
+            if st == L.CANCELING:
+                # 취소 요청 뒤 원격이 멈췄다 (Replicate canceled, fal 취소 오류 등).
+                if self.ledger.transition(job_id, {L.CANCELING}, status=L.CANCELED, error=None):
+                    self.audit.write("canceled", job_id=job_id)
+                return
             if self.ledger.transition(job_id, L.COLLECTABLE | {L.DOWNLOADING}, status=L.FAILED, error=state.error):
                 self.audit.write("failed", job_id=job_id, error=state.error)
             return
@@ -631,6 +649,91 @@ class App:
         elif st not in L.PENDING:
             raise AppError(f"내려받을 수 없는 상태입니다: {st}. {STATUS_MESSAGES.get(st, '')}")
         return await self.status(job_id, wait_seconds)
+
+    # ── 도구: cancel_video ──
+    async def cancel(self, job_id: str) -> dict[str, Any]:
+        """진행 중인(queued/running) 작업에 취소 요청을 보내고 canceling 으로 표시한다.
+
+        원격이 정말 멈췄는지는 수거기가 확인해 canceled 로 확정한다. 그사이 원격이 끝났으면 (이미 과금) 영상을
+        정상적으로 받는다. 이미 원격에서 끝났거나 완료를 기록한 작업은 취소하지 않는다. 취소 요청이 실패하면 기록을
+        바꾸지 않는다. 취소 전에 과금이 시작됐을 수 있으므로 예상 비용은 사용량에 남긴다 (보수적).
+        """
+        job = self.ledger.get(job_id)
+        if job is None:
+            raise AppError(f"작업을 찾을 수 없습니다: {job_id}")
+        st = job["status"]
+        if st in (L.CANCELED, L.CANCELING):
+            return self._view(job_id, job)
+        if st == L.UNKNOWN:
+            raise AppError("생성 요청의 결과를 알 수 없는 작업이라 서버가 취소할 수 없습니다. "
+                           "원격에서 돌고 있을 수 있으니 제공처 대시보드에서 직접 확인·취소하세요.")
+        if st == L.RESERVED:
+            raise AppError("생성 요청을 보내는 중이라 아직 취소할 수 없습니다. 잠시 뒤 다시 시도하세요.")
+        if st == L.DOWNLOADING or (st in L.COLLECTABLE and job.get("completed_at")):
+            raise AppError("생성이 이미 끝나 결과를 내려받는 중이라 취소하지 않았습니다. get_video_status 로 확인하세요.")
+        if st not in L.COLLECTABLE:
+            raise AppError(f"이미 끝난 작업이라 취소할 수 없습니다: {st}. {STATUS_MESSAGES.get(st, '')}")
+        provider = self.providers.get(job["provider"])
+        if provider is None:
+            raise AppError(f"{job['provider']} 키가 없어 이 작업을 취소할 수 없습니다.")
+
+        # 원격에서 이미 끝났으면 취소하지 않는다 (끝난 결과를 버리지 않게). 조회 실패는 취소를 막지 않는다.
+        try:
+            state = await provider.get_task(job)
+        except ProviderError as e:
+            log.warning("취소 전 상태 조회 실패 %s: %s", job_id, e.message)
+        else:
+            if state.status in ("succeeded", "failed"):
+                self.collector.wake()
+                raise AppError(f"원격 작업이 이미 끝나서({state.status}) 취소하지 않았습니다. "
+                               "get_video_status 로 결과를 확인하세요.")
+        try:
+            await provider.cancel(job)
+        except ProviderError as e:
+            self.audit.write("cancel_failed", job_id=job_id, error=e.message)
+            raise AppError(f"취소 요청이 실패했습니다: {e.message} 작업은 그대로 진행됩니다. "
+                           "이미 끝났을 수 있으니 get_video_status 로 확인하세요.") from e
+        marked = self.ledger.mark_canceling(job_id)
+        self.audit.write("cancel_requested", job_id=job_id, provider=job["provider"], remote_id=job.get("remote_id"),
+                         marked=marked is not None)
+        self.collector.wake()
+        if marked is None:
+            # 그사이 수거기가 상태를 바꿨다 (원격 완료·실패, 다른 cancel). 완료된 결과는 그대로 받는다.
+            current = self.ledger.get(job_id) or job
+            view = self._view(job_id, current)
+            if current["status"] not in (L.CANCELED, L.CANCELING):
+                view["message"] = (f"취소 요청은 보냈지만 그사이 작업 상태가 {current['status']} 로 바뀌어 "
+                                   "취소로 표시하지 않았습니다. " + view["message"])
+            return view
+        # 수거기가 원격 상태를 확인할 시간을 잠깐 준다 (대기열에서 취소되면 보통 바로 canceled 가 된다).
+        return await self.status(job_id, CANCEL_WAIT_SEC)
+
+    # ── 도구: list_jobs ──
+    def list_jobs(self, status: str | None = None, limit: int = 20) -> dict[str, Any]:
+        """최근 작업을 새것부터 돌려준다. status 로 거를 수 있다."""
+        status = (status or "").strip().lower() or None
+        if status is not None and status not in L.PENDING | L.TERMINAL:
+            raise AppError(f"알 수 없는 상태: {status!r}. 가능한 값: {', '.join(sorted(L.PENDING | L.TERMINAL))}")
+        limit = max(1, min(int(limit), LIST_JOBS_MAX))
+        jobs = self.ledger.jobs(frozenset({status}) if status else None)
+        ordered = sorted(jobs.items(), key=lambda kv: (datetime.fromisoformat(kv[1]["created_at"]), kv[0]), reverse=True)
+        out = []
+        for job_id, job in ordered[:limit]:
+            view = self._view(job_id, job)
+            view.pop("message", None)   # 목록에서는 상태별 안내 문장을 빼서 짧게 한다
+            view["provider"] = job["provider"]
+            view["created_at"] = job["created_at"]
+            prompt = job.get("prompt")
+            if prompt:
+                prompt = redact(prompt, self.secrets.values())
+                view["prompt"] = prompt if len(prompt) <= LIST_PROMPT_CHARS else prompt[: LIST_PROMPT_CHARS - 1] + "…"
+            out.append(view)
+        return {
+            "jobs": out,
+            "total": len(jobs),
+            "returned": len(out),
+            "note": "새 작업부터 정렬했습니다. 자세한 상태는 get_video_status, 결과 확인은 preview_video 로 합니다.",
+        }
 
     def _view(self, job_id: str, job: dict[str, Any]) -> dict[str, Any]:
         view = {

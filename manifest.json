@@ -38,8 +38,10 @@
     {"name": "get_video_status", "description": "Poll a job; returns the saved file path when finished."},
     {"name": "preview_video", "description": "Six frames of a finished video tiled into one image (needs ffmpeg)."},
     {"name": "download_video", "description": "Retry the download of a finished video."},
-    {"name": "get_usage", "description": "Today's and this month's spend against the caps."},
-    {"name": "list_models", "description": "Allowed models, prices, durations and defaults."}
+    {"name": "cancel_video", "description": "Cancel a job that is still queued or running at the provider."},
+    {"name": "list_jobs", "description": "Recent jobs, newest first, with status, cost, prompt and saved file."},
+    {"name": "get_usage", "description": "Spend so far today and this month against the caps."},
+    {"name": "list_models", "description": "Model catalog: inputs, unit prices, durations and defaults."}
   ],
   "keywords": ["video", "video-generation", "seedance", "kling", "veo", "wan", "fal", "replicate", "budget"],
   "license": "MIT",

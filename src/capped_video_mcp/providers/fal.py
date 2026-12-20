@@ -141,8 +141,10 @@ class FalProvider:
 
     async def cancel(self, job: dict[str, Any]) -> None:
         url = job.get("remote_urls", {}).get("cancel")
-        if url:
-            await send(self._client, self.name, "PUT", url, retry=True, headers=self._headers)
+        if not url:
+            # 조용히 넘어가면 원격 작업이 계속 도는데 취소된 것으로 기록된다.
+            raise ProviderError("fal: 생성 응답에 취소 URL 이 없어 취소할 수 없습니다.")
+        await send(self._client, self.name, "PUT", url, retry=True, headers=self._headers)
 
     async def delete_remote(self, job: dict[str, Any]) -> None:
         # CDN 파일 삭제는 Platform API(ADMIN 범위 키 필요 가능성)가 필요하다.

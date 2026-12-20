@@ -64,6 +64,7 @@ def fast_sleep(monkeypatch):
 
     monkeypatch.setattr(base, "_sleep", quick)
     monkeypatch.setattr(service, "STATUS_WAIT_STEP_SEC", 0.01)
+    monkeypatch.setattr(service, "CANCEL_WAIT_SEC", 0)
 
 
 @pytest.fixture

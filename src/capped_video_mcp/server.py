@@ -32,12 +32,13 @@ log = logging.getLogger(__name__)
 
 INSTRUCTIONS = """\
 Video generation server. generate_video is billed, so call it only when the user asks for a video.
-After generating, check completion with get_video_status.
+After generating, check completion with get_video_status. To stop a job that is still queued or running, use
+cancel_video. list_jobs shows recent jobs (for example to find a job_id from an earlier session).
 The server saves finished videos to its output folder automatically; get_video_status returns the file path.
 Results are collected only while this server (session) is running, so avoid closing the session during a generation.
 If an error says not to resend the same request ("다시 보내지 마세요"), do not repeat it (risk of double billing).
-Models and prices: list_models. Remaining budget: get_usage.
-To see what each model costs and which is cheapest within the budget, call estimate_video first (free).
+Prices: list_models is the catalog (unit prices and limits per model), estimate_video quotes one specific request
+across models (free; call it before generating), get_usage reports spend so far against the caps.
 Use preview_video (free) to get frames of a finished video and check that it matches the request."""
 
 _EXPECTED = (PolicyError, AppError, LedgerError)
@@ -141,7 +142,7 @@ def create_server(app: App) -> MCPServer:
         """Check a job's status. Not billed.
 
         Waits up to wait_seconds (max 60) for the job to finish.
-        If status is queued/running/downloading, call this tool again.
+        If status is queued/running/canceling/downloading, call this tool again.
         When it is succeeded, file holds the path of the saved video.
         """
         try:
@@ -161,9 +162,44 @@ def create_server(app: App) -> MCPServer:
         except _EXPECTED as e:
             raise tool_error(e) from e
 
+    @mcp.tool(annotations=ToolAnnotations(read_only_hint=False, destructive_hint=True,
+                                          idempotent_hint=True, open_world_hint=True))
+    async def cancel_video(job_id: str) -> dict[str, Any]:
+        """Cancel a job that is still queued or running at the provider. Not billed itself.
+
+        Use it when the user no longer wants a video that is being generated. The job becomes canceling, then
+        canceled once the provider stops it (the call waits up to 10 s for that). If the generation finishes before
+        the provider stops, the video is billed and saved as usual. A job whose generation has already finished is
+        not canceled (check get_video_status). Billing may already have started before the cancel, so the job's
+        estimated cost stays in get_usage; check the provider dashboard for the actual charge. Canceling a job that
+        is already canceling or canceled returns it unchanged.
+        """
+        try:
+            return await app.cancel(job_id)
+        except _EXPECTED as e:
+            raise tool_error(e) from e
+
+    @mcp.tool(annotations=ToolAnnotations(read_only_hint=True, open_world_hint=False))
+    def list_jobs(status: str | None = None, limit: int = 20) -> dict[str, Any]:
+        """List recent generation jobs, newest first, with status, model, cost, prompt and saved file path. Not billed.
+
+        Use it to find a job_id (for example from an earlier session) before calling get_video_status,
+        preview_video, download_video or cancel_video. status filters to one state: reserved, queued, running,
+        canceling, downloading, succeeded, failed, create_failed, unknown, lost or canceled. limit is 1 to 100 (default 20).
+        """
+        try:
+            return app.list_jobs(status, limit)
+        except _EXPECTED as e:
+            raise tool_error(e) from e
+
     @mcp.tool(annotations=ToolAnnotations(read_only_hint=True, open_world_hint=False))
     def get_usage() -> dict[str, Any]:
-        """Return today's and this month's generation count and estimated spend, the caps, and jobs in progress."""
+        """Return spend so far: today's and this month's generation count and estimated spend, the caps, the remaining
+        budget and the number of jobs in progress. Not billed.
+
+        This reports money already committed. For what a new request would cost, use estimate_video; for per-model
+        unit prices, use list_models.
+        """
         try:
             return app.usage()
         except _EXPECTED as e:
@@ -198,10 +234,12 @@ def create_server(app: App) -> MCPServer:
         reference_audio_paths: list[str] | None = None,
         reference_dir: str | None = None,
     ) -> dict[str, Any]:
-        """Estimate cost without billing. Returns the models that fit the constraints (duration, resolution, aspect
-        ratio), cheapest first, with the remaining budget.
+        """Quote one specific request without billing. Returns the total estimated cost of that request on every model
+        that fits the constraints (duration, resolution, aspect ratio), cheapest first, and whether it fits the
+        remaining budget.
 
-        Use it before generate_video to pick a model or to check the budget. cheapest is the cheapest model within the
+        Use it before generate_video to pick a model or to check the budget (list_models only has unit prices;
+        get_usage only has spend so far). cheapest is the cheapest model within the
         budget. Constraints you leave out are set to each model's cheapest values. Models that cannot meet the
         constraints are listed in unavailable with the reason. With prompt, it also reports a recent identical request
         (duplicate_of).
@@ -217,7 +255,10 @@ def create_server(app: App) -> MCPServer:
 
     @mcp.tool(annotations=ToolAnnotations(read_only_hint=True, open_world_hint=False))
     def list_models() -> dict[str, Any]:
-        """Return the available models, per-second prices by resolution (USD), duration ranges and the defaults.
+        """Return the model catalog: each model's input kind, allowed resolutions, durations and aspect ratios, unit
+        prices (USD per second or per clip, by resolution) and the defaults. Not billed.
+
+        Use it to see what a model accepts. For the total cost of a specific request, use estimate_video.
 
         Models whose input is image are image-to-video models and need image_path in generate_video.
         Models whose input is reference are reference-to-video models and need reference images
